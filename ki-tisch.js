@@ -4,7 +4,7 @@
 // 3. Der DC einer solchen Anfrage wird an den Wurf weitergegeben (Midi weiß dann "misslungen", z.B. für Psi-Bolstered Knack).
 // 4. Wurfwaffen: außerhalb der Nahkampf-Reichweite automatisch "geworfen", sonst Nahkampf – kein Auswahlfenster.
 // 5. Zauberflächen (Midi/dnd5e) werden als Umriss statt als volle Fläche gezeichnet.
-// 6. BG3-HUD bekommt einmal pro Browser eine Startgröße.
+// 6. BG3-HUD bekommt einmal pro Browser eine Startgröße; beim DM brechen Feldnamen auf zwei Zeilen um.
 const ID = "ki-tisch";
 
 Hooks.once("init", () => {
@@ -192,6 +192,19 @@ Hooks.once("ready", async () => {
     await game.settings.set("bg3-hud-core", "uiScale", want);
     await game.settings.set(ID, "hudScaleDone", want);
   } catch (err) { console.warn(ID, "hudScale", err); }
+});
+
+// Nur beim DM: Namen in BG3-Feldern auf bis zu zwei Zeilen umbrechen statt mit "…" abschneiden.
+// ponytail: feste Werte, kein Setting – Spielerleisten bleiben unverändert.
+Hooks.once("ready", () => {
+  if (!game.user.isGM || !game.modules.get("bg3-hud-core")?.active) return;
+  const s = document.createElement("style");
+  s.id = "ki-tisch-bg3-namen";
+  s.textContent = `body #bg3-hotbar-container[data-item-name="true"] .hotbar-item-name{
+    display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;
+    white-space:normal;text-overflow:clip;overflow-wrap:anywhere;
+    font-size:.62em;line-height:1.15;padding:1px 2px}`;
+  document.head.appendChild(s);
 });
 
 /* ---------- 7. DM-Pult ---------- */
