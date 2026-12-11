@@ -21,7 +21,7 @@ Hooks.once("init", () => {
   game.settings.register(ID, "hudScale", {
     name: "BG3-Leiste: Startgröße (%)",
     hint: "Wird einmal pro Browser gesetzt (Auto Scale aus). Danach kann jeder selbst nachstellen. 0 = nichts setzen.",
-    scope: "world", config: true, type: Number, default: 150
+    scope: "world", config: true, type: Number, default: 100
   });
   game.settings.register(ID, "hudScaleDone", {scope: "client", config: false, type: Number, default: 0});
 });
@@ -120,21 +120,48 @@ Hooks.on("updateChatMessage", msg => {
 });
 
 /* ---------- 4. Wurfwaffen automatisch ---------- */
-function autoAttackMode(activity) {
-  const item = activity?.item;
-  if (!item?.system?.properties?.has?.("thr")) return null;
+// {mode, dist} für eine Waffe mit Wurf- und Nahkampfmodus, sonst null
+function modeFor(item, tok, tgt) {
+  if (!item?.system?.properties?.has?.("thr") || !tok || !tgt) return null;
   const modes = (item.system.attackModes ?? []).map(m => m.value).filter(Boolean);
   const thrown = modes.find(m => m.startsWith("thrown"));
   const melee = modes.find(m => !m.startsWith("thrown") && m !== "ranged");
   if (!thrown || !melee) return null;
-  const tok = activity.actor?.getActiveTokens()?.[0];
-  const tgt = [...game.user.targets][0];
-  if (!tok || !tgt) return null;
   let d = globalThis.MidiQOL?.computeDistance?.(tok, tgt);
   if (!(d >= 0)) d = canvas.grid.measurePath([tok.center, tgt.center]).distance;
   const reach = Number(item.system.range?.reach) || 5;
-  return d > reach ? thrown : melee;
+  return {mode: d > reach ? thrown : melee, dist: Math.round(d)};
 }
+function autoAttackMode(activity) {
+  return modeFor(activity?.item, activity?.actor?.getActiveTokens()?.[0], [...game.user.targets][0])?.mode ?? null;
+}
+
+// Anzeige über dem Ziel: „Wurf“ oder „Nahkampf“, bevor angegriffen wird
+let modeLabel = null;
+function drawModeLabel() {
+  modeLabel?.destroy(); modeLabel = null;
+  if (!canvas?.ready) return;
+  const tgt = [...game.user.targets][0];
+  const tok = canvas.tokens.controlled[0] ?? game.user.character?.getActiveTokens()?.[0];
+  if (!tgt || !tok || tgt === tok) return;
+  const lines = [];
+  for (const item of tok.actor?.items ?? []) {
+    if (item.type !== "weapon" || !item.system.equipped) continue;
+    const info = modeFor(item, tok, tgt);
+    if (info) lines.push(`${item.name.split(" [")[0]}: ${info.mode.startsWith("thrown") ? "WURF" : "Nahkampf"} (${info.dist} ft)`);
+  }
+  if (!lines.length) return;
+  const thrown = lines.some(l => l.includes("WURF"));
+  modeLabel = new PIXI.Text(lines.join("\n"), Object.assign(CONFIG.canvasTextStyle.clone(), {fontSize: 34, fontWeight: "bold", strokeThickness: 6, fill: thrown ? 0xffa040 : 0xffffff, align: "center"}));
+  modeLabel.anchor.set(0.5, 1);
+  modeLabel.position.set(tgt.center.x, tgt.y - 8);
+  canvas.controls.addChild(modeLabel);
+}
+let labelQueued = false;
+const queueLabel = () => { if (labelQueued) return; labelQueued = true; requestAnimationFrame(() => { labelQueued = false; drawModeLabel(); }); };
+// refreshToken läuft auch während Bewegungs-Animationen: Anzeige wandert mit (ein Neuzeichnen pro Frame)
+for (const h of ["targetToken", "controlToken", "refreshToken", "updateItem"]) Hooks.on(h, queueLabel);
+Hooks.on("canvasTearDown", () => { modeLabel?.destroy(); modeLabel = null; });
 Hooks.once("ready", () => {
   if (!globalThis.libWrapper || !CONFIG.DND5E?.activityTypes?.attack?.documentClass) return;
   libWrapper.register(ID, "CONFIG.DND5E.activityTypes.attack.documentClass.prototype.rollAttack", function (wrapped, config = {}, ...rest) {
