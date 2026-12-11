@@ -287,7 +287,15 @@ function letzteAktionen(max = 6) {
       grp(m.id, m, who(m), `${ab}-Rettungswurf`).save = {total: r.total, dc: r.options?.target};
     }
   }
-  return [...groups.values()].sort((x, y) => y.ts - x.ts).slice(0, max);
+  // Mehrere Strahlen/Angriffe derselben Figur mit derselben Waffe innerhalb einer Minute = eine Karte.
+  const out = [];
+  for (const g of [...groups.values()].sort((x, y) => y.ts - x.ts)) {
+    const prev = out.at(-1);
+    if (prev && !g.save && !prev.save && prev.wer === g.wer && prev.titel === g.titel && prev.ts - g.ts < 60e3) {
+      for (const [k, z] of g.ziele) prev.ziele.set(k + "#" + g.key, z);
+    } else out.push(g);
+  }
+  return out.slice(0, max);
 }
 
 const CSS = `<style>
@@ -332,10 +340,10 @@ class DmPult extends foundry.applications.api.ApplicationV2 {
       const sv = g.save ? ` <span>${g.save.total}${g.save.dc ? " vs SG " + g.save.dc : ""}</span>${g.save.dc ? (g.save.total >= g.save.dc ? ' <b class="ok">✔</b>' : ' <b class="no">✖</b>') : ""}` : "";
       return `<div class="ki-card ${art}"><div class="ki-kopf" data-msg="${g.m.id}"><b>${esc(g.wer)}</b><span class="ki-dim">${esc(g.titel)}</span>${sv}<span class="ki-zeit">${vor(g.ts)}</span></div>
         ${ziele.map(z => `<div class="ki-z ${z.undo?.done ? "weg" : ""}">
-          <span>→ ${esc(z.name)}${z.erg ? ` <span class="${z.treffer ? "ok" : "no"}">${z.wurf ?? "?"}${z.ac != null ? " vs AC " + z.ac : ""} ${z.erg}</span>` : ""}</span>
+          <span>→ ${esc(z.name)}</span>
           <span>${z.hp ? `TP ${z.hp}` : ""}</span>
           <span>${z.undo && !z.undo.done ? `<a class="ki-btn" data-undo="${z.undo.msg}" data-i="${z.undo.i}" title="TP zurücksetzen"><i class="fas fa-rotate-left"></i></a>` : ""}</span>
-          ${z.dmg ? `<span class="ki-zeile2 ${z.heil ? "gruen" : "dmg"}">${z.heil ? "+" : "−"}${esc(z.dmg)}${z.gerettet ? " (Rettungswurf geschafft)" : ""}</span>` : ""}
+          ${z.erg || z.dmg ? `<span class="ki-zeile2">${z.erg ? `<span class="${z.treffer ? "ok" : "no"}">${z.wurf ?? "?"}${z.ac != null ? " vs AC " + z.ac : ""} ${z.erg}</span>` : ""}${z.erg && z.dmg ? " · " : ""}${z.dmg ? `<span class="${z.heil ? "gruen" : "dmg"}">${z.heil ? "+" : "−"}${esc(z.dmg)}${z.gerettet ? " (Rettungswurf geschafft)" : ""}</span>` : ""}</span>` : ""}
         </div>`).join("")}</div>`;
     }).join("");
     return `${CSS}${top}
