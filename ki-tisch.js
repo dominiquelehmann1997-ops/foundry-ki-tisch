@@ -213,19 +213,28 @@ Hooks.on("midi-qol.RollComplete", async wf => {
 
 const DMG = {slashing: "Hieb", piercing: "Stich", bludgeoning: "Wucht", fire: "Feuer", cold: "Kälte", lightning: "Blitz", thunder: "Schall", poison: "Gift", acid: "Säure", necrotic: "nekrotisch", radiant: "gleißend", force: "Energie", psychic: "psychisch", healing: "Heilung", temphp: "temp. TP"};
 const ABIL = {str: "STÄ", dex: "GES", con: "KON", int: "INT", wis: "WEI", cha: "CHA"};
+const SKILL = {acr: "Akrobatik", ani: "Mit Tieren umgehen", arc: "Arkane Kunde", ath: "Athletik", dec: "Täuschen", his: "Geschichte", ins: "Motiv erkennen", itm: "Einschüchtern", inv: "Nachforschungen", med: "Heilkunde", nat: "Naturkunde", prc: "Wahrnehmung", prf: "Auftreten", per: "Überzeugen", rel: "Religion", slt: "Fingerfertigkeit", ste: "Heimlichkeit", sur: "Überlebenskunst"};
 const esc = s => foundry.utils.escapeHTML?.(String(s ?? "")) ?? String(s ?? "");
-const short = s => String(s ?? "").replace(/^TEST Marvin – /, "");
+const short = s => String(s ?? "").replace(/^TEST Marvin – /, "").replace(/ \(Test\)$/, "");
 const who = msg => short(canvas.scene?.tokens.get(msg.speaker?.token)?.name ?? msg.speaker?.alias ?? msg.author?.name);
-const MAXALT = 2 * 3600e3;
+const vor = ts => { const m = Math.round((Date.now() - ts) / 60e3); return m < 1 ? "gerade" : m < 60 ? `vor ${m} min` : `vor ${Math.round(m / 60)} h`; };
+const MAXALT = 30 * 60e3; // ponytail: ältere Anfragen gelten als vergessen; länger nötig, Wert hochsetzen
+
+function probeName(f) {
+  const r = f.requests?.[0];
+  if (r?.type === "save") return `${ABIL[r.key] ?? r.key}-Rettungswurf`;
+  if (r?.type === "ability") return `${ABIL[r.key] ?? r.key}-Probe`;
+  if (r?.type === "skill") return SKILL[r.key] ?? r.name;
+  return fmtName(f);
+}
 
 function offeneAnfragen() {
   const out = [];
-  for (const m of game.messages.contents.slice(-80)) {
+  for (const m of game.messages.contents.slice(-80).reverse()) {
     const f = m.flags?.["monks-tokenbar"];
     if (f?.what !== "savingthrow" || m.getFlag(ID, "aus") || Date.now() - m.timestamp > MAXALT) continue;
     const toks = Object.entries(f).filter(([k, v]) => k.startsWith("token") && v?.uuid).map(([, v]) => v);
-    if (!toks.some(t => t.roll === undefined)) continue;
-    out.push({m, f, toks});
+    if (toks.some(t => t.roll === undefined)) out.push({m, f, toks});
   }
   return out;
 }
@@ -235,67 +244,104 @@ function konzentration() {
   const st = CONFIG.specialStatusEffects?.CONCENTRATING ?? "concentrating";
   for (const t of canvas.tokens?.placeables ?? []) {
     const a = t.actor; if (!a || seen.has(a.uuid)) continue; seen.add(a.uuid);
-    for (const e of a.effects) if (!e.disabled && e.statuses?.has(st)) out.push(`${short(t.name)}: ${esc(e.name.replace(/^[^:]*:\s*/, ""))}`);
+    for (const e of a.effects) if (!e.disabled && e.statuses?.has(st)) out.push({wer: short(t.name), was: e.name.replace(/^[^:]*:\s*/, "")});
   }
   return out;
 }
 
-function letzteAktionen(max = 8) {
-  const rows = [];
-  for (const m of game.messages.contents.slice(-60).reverse()) {
-    if (rows.length >= max) break;
-    const a = m.getFlag(ID, "angriff");
-    if (a) {
-      for (const z of a.ziele) {
-        const erg = a.krit ? "KRIT" : a.patzer ? "Patzer" : z.treffer ? "Treffer" : "daneben";
-        rows.push({m, html: `<b>${esc(who(m))}</b> → ${esc(short(z.name))}: ${a.total ?? "?"}${z.ac != null ? " vs AC " + z.ac : ""} <b class="${z.treffer ? "ki-ok" : "ki-no"}">${erg}</b>`});
-      }
-      continue;
-    }
+// Angriff, Schaden und Rettungswürfe einer Aktion zu einer Karte bündeln (Schlüssel = Karte der Aktion).
+function letzteAktionen(max = 6) {
+  const groups = new Map();
+  const grp = (key, m, wer, titel) => {
+    let g = groups.get(key);
+    if (!g) groups.set(key, g = {key, m, wer, titel, ts: m.timestamp, ziele: new Map()});
+    return g;
+  };
+  const ziel = (g, name) => { let z = g.ziele.get(name); if (!z) g.ziele.set(name, z = {name}); return z; };
+  for (const m of game.messages.contents.slice(-100).reverse()) {
     const undo = m.type === "midi-qol.damage" ? m.flags?.["midi-qol"]?.undoDamage : null;
     if (undo?.length) {
+      const o = m.system?.origin;
+      const wer = short(o?.speaker?.alias ?? fromUuidSync(m.flags["midi-qol"].actorUuid)?.name ?? "?");
+      const g = grp(o?._id ?? m.id, m, wer, String(o?.title ?? m.flavor ?? "Schaden").replace(/ - .*$/, ""));
       undo.forEach((u, i) => {
-        const ziel = short(fromUuidSync(u.targetUuid)?.name ?? fromUuidSync(u.actorUuid)?.name ?? "?");
-        const arten = (u.calculatedDamages ?? []).filter(d => d.value).map(d => `${d.value} ${DMG[d.type] ?? d.type}`).join(" + ") || `${u.hpDamage}`;
-        const gerettet = u.options?.midi?.saved ? " (gerettet)" : "";
-        const zurueck = m.getFlag(ID, "undo." + i);
-        rows.push({m, i, html: `&nbsp;&nbsp;↳ ${esc(ziel)}: ${esc(arten)}${gerettet} · TP ${u.oldHP}→${u.newHP}${u.newTempHP !== u.oldTempHP ? ` (temp ${u.oldTempHP}→${u.newTempHP})` : ""}`, undo: !zurueck, undone: !!zurueck});
+        const z = ziel(g, short(fromUuidSync(u.targetUuid)?.name ?? fromUuidSync(u.actorUuid)?.name ?? "?"));
+        z.dmg = (u.calculatedDamages ?? []).filter(d => d.value).map(d => `${d.value} ${DMG[d.type] ?? d.type}`).join(" + ") || String(u.hpDamage);
+        z.heil = (u.calculatedDamages ?? []).every(d => d.type === "healing" || d.type === "temphp");
+        z.hp = `${u.oldHP}→${u.newHP}` + (u.newTempHP !== u.oldTempHP ? ` (temp ${u.oldTempHP}→${u.newTempHP})` : "");
+        z.gerettet = !!u.options?.midi?.saved;
+        z.undo = {msg: m.id, i, done: !!m.getFlag(ID, "undo." + i)};
       });
+      continue;
+    }
+    const a = m.getFlag(ID, "angriff");
+    if (a) {
+      const it = m.getAssociatedItem?.();
+      const g = grp(m.id, m, who(m), it?.name ?? m.system?.activity?.name ?? "Angriff");
+      g.m = m;
+      for (const t of a.ziele) Object.assign(ziel(g, short(t.name)), {wurf: a.total, ac: t.ac, erg: a.krit ? "KRIT" : a.patzer ? "Patzer" : t.treffer ? "Treffer" : "daneben", treffer: t.treffer || a.krit});
       continue;
     }
     if (m.type === "save" && m.rolls[0]) {
       const r = m.rolls[0], ab = ABIL[r.options?.ability ?? m.flags?.dnd5e?.roll?.ability] ?? "";
-      const dc = r.options?.target;
-      const erg = dc ? (r.total >= dc ? ` <b class="ki-ok">✔</b>` : ` <b class="ki-no">✖</b>`) : "";
-      rows.push({m, html: `<b>${esc(who(m))}</b>: ${ab} Rettung ${r.total}${dc ? " vs DC " + dc : ""}${erg}`});
+      grp(m.id, m, who(m), `${ab}-Rettungswurf`).save = {total: r.total, dc: r.options?.target};
     }
   }
-  return rows;
+  return [...groups.values()].sort((x, y) => y.ts - x.ts).slice(0, max);
 }
+
+const CSS = `<style>
+  .ki-dm-pult .window-content{padding:6px 8px 8px;font-size:13px;overflow-y:auto;display:block}
+  .ki-dm-pult .ki-top{display:flex;justify-content:space-between;padding:4px 8px;border-radius:4px;background:color-mix(in srgb,currentColor 8%,transparent);font-weight:600}
+  .ki-dm-pult h4{display:flex;gap:6px;margin:10px 0 3px;padding-bottom:2px;border-bottom:1px solid color-mix(in srgb,currentColor 20%,transparent);font-size:11px;letter-spacing:.08em;text-transform:uppercase;opacity:.75}
+  .ki-dm-pult .ki-leer{opacity:.45;font-style:italic;padding-left:4px}
+  .ki-dm-pult .ki-card{padding:4px 7px;margin:4px 0;border-radius:4px;background:color-mix(in srgb,currentColor 5%,transparent);border-left:3px solid #777}
+  .ki-dm-pult .ki-card.warte{border-left-color:#e0a030}.ki-dm-pult .ki-card.schaden{border-left-color:#c55}.ki-dm-pult .ki-card.heil{border-left-color:#5a5}.ki-dm-pult .ki-card.rw{border-left-color:#58c}
+  .ki-dm-pult .ki-kopf{display:flex;gap:6px;align-items:baseline}
+  .ki-dm-pult .ki-kopf[data-msg]{cursor:pointer}.ki-dm-pult .ki-kopf[data-msg]:hover b{text-decoration:underline}
+  .ki-dm-pult .ki-dim{opacity:.65;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ki-dm-pult .ki-zeit{margin-left:auto;opacity:.45;font-size:11px;white-space:nowrap}
+  .ki-dm-pult .ki-z{display:grid;grid-template-columns:1fr auto 18px;gap:2px 8px;align-items:baseline;padding:2px 0 0 8px}
+  .ki-dm-pult .ki-z .ki-zeile2{grid-column:1/-1;font-size:12px;opacity:.85;padding-left:8px}
+  .ki-dm-pult .ok{color:#5c5}.ki-dm-pult .no{color:#e55}.ki-dm-pult .dmg{color:#e77}.ki-dm-pult .gruen{color:#6c6}
+  .ki-dm-pult .ki-chip{display:inline-flex;gap:5px;align-items:center;padding:1px 8px;margin:3px 4px 0 0;border-radius:10px;background:color-mix(in srgb,currentColor 9%,transparent)}
+  .ki-dm-pult .ki-btn{cursor:pointer;opacity:.75}.ki-dm-pult .ki-btn:hover{opacity:1;color:#ffa040}
+  .ki-dm-pult .weg{text-decoration:line-through;opacity:.4}
+</style>`;
 
 class DmPult extends foundry.applications.api.ApplicationV2 {
   static DEFAULT_OPTIONS = {
     id: "ki-dm-pult", classes: ["ki-dm-pult"],
     window: {title: "DM-Pult", icon: "fas fa-chess-rook", resizable: true, minimizable: true},
-    position: {width: 400, height: "auto"}
+    position: {width: 380, height: "auto"}
   };
   async _renderHTML() {
     const offen = offeneAnfragen(), konz = konzentration(), akt = letzteAktionen();
-    this._akt = akt;
-    const o = offen.map(({m, f, toks}) => `<div class="ki-req"><div><b>${esc(fmtName(f))}</b>${f.dc ? " DC " + f.dc : ""}
-        <a class="ki-x" data-aus="${m.id}" title="Ausblenden">✕</a></div>
-        ${toks.map(t => `<div class="ki-row">&nbsp;&nbsp;${esc(short(t.name))} ${t.roll === undefined
-          ? `⏳ <a class="ki-btn" data-roll="${m.id}" data-tok="${t.id}">für ihn würfeln</a>`
-          : `<b class="${t.passed === false ? "ki-no" : "ki-ok"}">${t.passed === false ? "✖" : "✔"} ${t.total ?? ""}</b>`}</div>`).join("")}</div>`).join("") || "<i>nichts offen</i>";
-    const k = konz.map(s => `<div class="ki-row">${s}</div>`).join("") || "<i>niemand</i>";
-    const a = akt.map((r, n) => `<div class="ki-row ki-akt" data-n="${n}">${r.html}${r.undo ? ` <a class="ki-btn" data-undo="${n}" title="Schaden rückgängig">↶</a>` : r.undone ? " <i>(rückgängig)</i>" : ""}</div>`).join("") || "<i>noch nichts</i>";
-    return `<style>
-      .ki-dm-pult .window-content{padding:6px 8px;font-size:13px;overflow-y:auto}
-      .ki-dm-pult h4{margin:6px 0 2px;border-bottom:1px solid #888;font-size:12px;letter-spacing:.05em}
-      .ki-dm-pult .ki-row{margin:1px 0}.ki-dm-pult .ki-ok{color:#5c5}.ki-dm-pult .ki-no{color:#e55}
-      .ki-dm-pult .ki-btn,.ki-dm-pult .ki-x{cursor:pointer;text-decoration:underline}.ki-dm-pult .ki-x{float:right;text-decoration:none}
-      .ki-dm-pult .ki-akt{cursor:pointer}.ki-dm-pult .ki-akt:hover{background:rgba(255,255,255,.08)}
-    </style><h4>OFFEN</h4>${o}<h4>KONZENTRATION</h4>${k}<h4>LETZTE AKTIONEN</h4>${a}`;
+    const c = game.combat;
+    const top = c?.started ? `<div class="ki-top"><span>Runde ${c.round}</span><span>am Zug: ${esc(short(c.combatant?.name))}</span></div>` : "";
+    const o = offen.map(({m, f, toks}) => `<div class="ki-card warte">
+        <div class="ki-kopf"><b>${esc(probeName(f))}</b>${f.dc ? `<span class="ki-dim">SG ${f.dc}</span>` : ""}<span class="ki-zeit">${vor(m.timestamp)}</span>
+        <a class="ki-btn" data-aus="${m.id}" title="Ausblenden"><i class="fas fa-xmark"></i></a></div>
+        <div>${toks.map(t => t.roll === undefined
+          ? `<span class="ki-chip">⏳ ${esc(short(t.name))} <a class="ki-btn" data-roll="${m.id}" data-tok="${t.id}" title="Für ihn würfeln"><i class="fas fa-dice-d20"></i></a></span>`
+          : `<span class="ki-chip ${t.passed === false ? "no" : "ok"}">${t.passed === false ? "✖" : "✔"} ${esc(short(t.name))} ${t.total ?? ""}</span>`).join("")}</div></div>`).join("");
+    const k = konz.map(x => `<span class="ki-chip"><b>${esc(x.wer)}</b> ${esc(x.was)}</span>`).join("");
+    const a = akt.map(g => {
+      const ziele = [...g.ziele.values()];
+      const art = g.save ? "rw" : ziele.some(z => z.dmg && !z.heil) ? "schaden" : ziele.some(z => z.heil) ? "heil" : "";
+      const sv = g.save ? ` <span>${g.save.total}${g.save.dc ? " vs SG " + g.save.dc : ""}</span>${g.save.dc ? (g.save.total >= g.save.dc ? ' <b class="ok">✔</b>' : ' <b class="no">✖</b>') : ""}` : "";
+      return `<div class="ki-card ${art}"><div class="ki-kopf" data-msg="${g.m.id}"><b>${esc(g.wer)}</b><span class="ki-dim">${esc(g.titel)}</span>${sv}<span class="ki-zeit">${vor(g.ts)}</span></div>
+        ${ziele.map(z => `<div class="ki-z ${z.undo?.done ? "weg" : ""}">
+          <span>→ ${esc(z.name)}${z.erg ? ` <span class="${z.treffer ? "ok" : "no"}">${z.wurf ?? "?"}${z.ac != null ? " vs AC " + z.ac : ""} ${z.erg}</span>` : ""}</span>
+          <span>${z.hp ? `TP ${z.hp}` : ""}</span>
+          <span>${z.undo && !z.undo.done ? `<a class="ki-btn" data-undo="${z.undo.msg}" data-i="${z.undo.i}" title="TP zurücksetzen"><i class="fas fa-rotate-left"></i></a>` : ""}</span>
+          ${z.dmg ? `<span class="ki-zeile2 ${z.heil ? "gruen" : "dmg"}">${z.heil ? "+" : "−"}${esc(z.dmg)}${z.gerettet ? " (Rettungswurf geschafft)" : ""}</span>` : ""}
+        </div>`).join("")}</div>`;
+    }).join("");
+    return `${CSS}${top}
+      <h4>Offene Würfe${offen.length ? ` (${offen.length})` : ""}</h4>${o || '<div class="ki-leer">nichts offen</div>'}
+      <h4>Konzentration</h4>${k ? `<div>${k}</div>` : '<div class="ki-leer">niemand</div>'}
+      <h4>Letzte Aktionen</h4>${a || '<div class="ki-leer">noch nichts</div>'}`;
   }
   _replaceHTML(result, content) {
     content.innerHTML = result;
@@ -307,15 +353,15 @@ class DmPult extends foundry.applications.api.ApplicationV2 {
     }));
     content.querySelectorAll("[data-undo]").forEach(b => b.addEventListener("click", async ev => {
       ev.stopPropagation();
-      const r = this._akt[Number(b.dataset.undo)], u = r?.m.flags["midi-qol"].undoDamage[r.i];
+      const m = game.messages.get(b.dataset.undo), i = Number(b.dataset.i), u = m?.flags["midi-qol"].undoDamage[i];
       const actor = fromUuidSync(u?.actorUuid);
       if (!actor) return ui.notifications.warn("Ziel nicht gefunden.");
       await actor.update({"system.attributes.hp.value": u.oldHP, "system.attributes.hp.temp": u.oldTempHP});
-      await r.m.setFlag(ID, "undo." + r.i, true);
+      await m.setFlag(ID, "undo." + i, true);
     }));
-    content.querySelectorAll(".ki-akt").forEach(row => row.addEventListener("click", () => {
-      const m = this._akt[Number(row.dataset.n)]?.m;
-      const P = foundry.applications.sidebar?.apps?.ChatPopout;
+    content.querySelectorAll(".ki-kopf[data-msg]").forEach(row => row.addEventListener("click", ev => {
+      if (ev.target.closest("a")) return;
+      const m = game.messages.get(row.dataset.msg), P = foundry.applications.sidebar?.apps?.ChatPopout;
       if (m && P) new P({message: m}).render(true);
     }));
   }
@@ -330,7 +376,7 @@ function oeffnePult() {
   pult.render({force: true, position: pos ?? {left: window.innerWidth - 430, top: 70}});
 }
 const neuZeichnen = foundry.utils.debounce(() => { if (pult?.rendered) pult.render(); }, 250);
-for (const h of ["createChatMessage", "updateChatMessage", "deleteChatMessage", "createActiveEffect", "deleteActiveEffect", "updateActiveEffect", "canvasReady"]) Hooks.on(h, neuZeichnen);
+for (const h of ["createChatMessage", "updateChatMessage", "deleteChatMessage", "createActiveEffect", "deleteActiveEffect", "updateActiveEffect", "canvasReady", "updateCombat", "updateActor"]) Hooks.on(h, neuZeichnen);
 Hooks.on("combatStart", () => oeffnePult());
 Hooks.on("updateCombat", (c, ch) => { if (ch.round === 1 && c.started) oeffnePult(); });
 Hooks.once("ready", () => { game.modules.get(ID).api = {pult: oeffnePult}; });
