@@ -193,3 +193,144 @@ Hooks.once("ready", async () => {
     await game.settings.set(ID, "hudScaleDone", want);
   } catch (err) { console.warn(ID, "hudScale", err); }
 });
+
+/* ---------- 7. DM-Pult ---------- */
+// Kleines Fenster nur für den DM: offene Würfel-Anfragen, Konzentration, letzte Angriffe/Schäden/Rettungswürfe.
+// Öffnet beim Kampfstart; manuell: game.modules.get("ki-tisch").api.pult()
+
+// Beim Würfelnden (Spieler oder DM): Ziele und Treffer an die Midi-Karte hängen, damit der DM sie sieht.
+Hooks.on("midi-qol.RollComplete", async wf => {
+  try {
+    if (!wf?.attackRoll) return;
+    const card = wf.itemCardUuid ? fromUuidSync(wf.itemCardUuid) : game.messages.get(wf.itemCardId);
+    if (!card?.canUserModify?.(game.user, "update")) return;
+    await card.setFlag(ID, "angriff", {
+      total: wf.attackTotal, krit: !!wf.isCritical, patzer: !!wf.isFumble,
+      ziele: [...(wf.targets ?? [])].map(t => ({name: t.name, ac: t.actor?.system?.attributes?.ac?.value ?? null, treffer: wf.hitTargets?.has?.(t) ?? false}))
+    });
+  } catch (err) { console.warn(ID, "angriff", err); }
+});
+
+const DMG = {slashing: "Hieb", piercing: "Stich", bludgeoning: "Wucht", fire: "Feuer", cold: "Kälte", lightning: "Blitz", thunder: "Schall", poison: "Gift", acid: "Säure", necrotic: "nekrotisch", radiant: "gleißend", force: "Energie", psychic: "psychisch", healing: "Heilung", temphp: "temp. TP"};
+const ABIL = {str: "STÄ", dex: "GES", con: "KON", int: "INT", wis: "WEI", cha: "CHA"};
+const esc = s => foundry.utils.escapeHTML?.(String(s ?? "")) ?? String(s ?? "");
+const short = s => String(s ?? "").replace(/^TEST Marvin – /, "");
+const who = msg => short(canvas.scene?.tokens.get(msg.speaker?.token)?.name ?? msg.speaker?.alias ?? msg.author?.name);
+const MAXALT = 2 * 3600e3;
+
+function offeneAnfragen() {
+  const out = [];
+  for (const m of game.messages.contents.slice(-80)) {
+    const f = m.flags?.["monks-tokenbar"];
+    if (f?.what !== "savingthrow" || m.getFlag(ID, "aus") || Date.now() - m.timestamp > MAXALT) continue;
+    const toks = Object.entries(f).filter(([k, v]) => k.startsWith("token") && v?.uuid).map(([, v]) => v);
+    if (!toks.some(t => t.roll === undefined)) continue;
+    out.push({m, f, toks});
+  }
+  return out;
+}
+
+function konzentration() {
+  const seen = new Set(), out = [];
+  const st = CONFIG.specialStatusEffects?.CONCENTRATING ?? "concentrating";
+  for (const t of canvas.tokens?.placeables ?? []) {
+    const a = t.actor; if (!a || seen.has(a.uuid)) continue; seen.add(a.uuid);
+    for (const e of a.effects) if (!e.disabled && e.statuses?.has(st)) out.push(`${short(t.name)}: ${esc(e.name.replace(/^[^:]*:\s*/, ""))}`);
+  }
+  return out;
+}
+
+function letzteAktionen(max = 8) {
+  const rows = [];
+  for (const m of game.messages.contents.slice(-60).reverse()) {
+    if (rows.length >= max) break;
+    const a = m.getFlag(ID, "angriff");
+    if (a) {
+      for (const z of a.ziele) {
+        const erg = a.krit ? "KRIT" : a.patzer ? "Patzer" : z.treffer ? "Treffer" : "daneben";
+        rows.push({m, html: `<b>${esc(who(m))}</b> → ${esc(short(z.name))}: ${a.total ?? "?"}${z.ac != null ? " vs AC " + z.ac : ""} <b class="${z.treffer ? "ki-ok" : "ki-no"}">${erg}</b>`});
+      }
+      continue;
+    }
+    const undo = m.type === "midi-qol.damage" ? m.flags?.["midi-qol"]?.undoDamage : null;
+    if (undo?.length) {
+      undo.forEach((u, i) => {
+        const ziel = short(fromUuidSync(u.targetUuid)?.name ?? fromUuidSync(u.actorUuid)?.name ?? "?");
+        const arten = (u.calculatedDamages ?? []).filter(d => d.value).map(d => `${d.value} ${DMG[d.type] ?? d.type}`).join(" + ") || `${u.hpDamage}`;
+        const gerettet = u.options?.midi?.saved ? " (gerettet)" : "";
+        const zurueck = m.getFlag(ID, "undo." + i);
+        rows.push({m, i, html: `&nbsp;&nbsp;↳ ${esc(ziel)}: ${esc(arten)}${gerettet} · TP ${u.oldHP}→${u.newHP}${u.newTempHP !== u.oldTempHP ? ` (temp ${u.oldTempHP}→${u.newTempHP})` : ""}`, undo: !zurueck, undone: !!zurueck});
+      });
+      continue;
+    }
+    if (m.type === "save" && m.rolls[0]) {
+      const r = m.rolls[0], ab = ABIL[r.options?.ability ?? m.flags?.dnd5e?.roll?.ability] ?? "";
+      const dc = r.options?.target;
+      const erg = dc ? (r.total >= dc ? ` <b class="ki-ok">✔</b>` : ` <b class="ki-no">✖</b>`) : "";
+      rows.push({m, html: `<b>${esc(who(m))}</b>: ${ab} Rettung ${r.total}${dc ? " vs DC " + dc : ""}${erg}`});
+    }
+  }
+  return rows;
+}
+
+class DmPult extends foundry.applications.api.ApplicationV2 {
+  static DEFAULT_OPTIONS = {
+    id: "ki-dm-pult", classes: ["ki-dm-pult"],
+    window: {title: "DM-Pult", icon: "fas fa-chess-rook", resizable: true, minimizable: true},
+    position: {width: 400, height: "auto"}
+  };
+  async _renderHTML() {
+    const offen = offeneAnfragen(), konz = konzentration(), akt = letzteAktionen();
+    this._akt = akt;
+    const o = offen.map(({m, f, toks}) => `<div class="ki-req"><div><b>${esc(fmtName(f))}</b>${f.dc ? " DC " + f.dc : ""}
+        <a class="ki-x" data-aus="${m.id}" title="Ausblenden">✕</a></div>
+        ${toks.map(t => `<div class="ki-row">&nbsp;&nbsp;${esc(short(t.name))} ${t.roll === undefined
+          ? `⏳ <a class="ki-btn" data-roll="${m.id}" data-tok="${t.id}">für ihn würfeln</a>`
+          : `<b class="${t.passed === false ? "ki-no" : "ki-ok"}">${t.passed === false ? "✖" : "✔"} ${t.total ?? ""}</b>`}</div>`).join("")}</div>`).join("") || "<i>nichts offen</i>";
+    const k = konz.map(s => `<div class="ki-row">${s}</div>`).join("") || "<i>niemand</i>";
+    const a = akt.map((r, n) => `<div class="ki-row ki-akt" data-n="${n}">${r.html}${r.undo ? ` <a class="ki-btn" data-undo="${n}" title="Schaden rückgängig">↶</a>` : r.undone ? " <i>(rückgängig)</i>" : ""}</div>`).join("") || "<i>noch nichts</i>";
+    return `<style>
+      .ki-dm-pult .window-content{padding:6px 8px;font-size:13px;overflow-y:auto}
+      .ki-dm-pult h4{margin:6px 0 2px;border-bottom:1px solid #888;font-size:12px;letter-spacing:.05em}
+      .ki-dm-pult .ki-row{margin:1px 0}.ki-dm-pult .ki-ok{color:#5c5}.ki-dm-pult .ki-no{color:#e55}
+      .ki-dm-pult .ki-btn,.ki-dm-pult .ki-x{cursor:pointer;text-decoration:underline}.ki-dm-pult .ki-x{float:right;text-decoration:none}
+      .ki-dm-pult .ki-akt{cursor:pointer}.ki-dm-pult .ki-akt:hover{background:rgba(255,255,255,.08)}
+    </style><h4>OFFEN</h4>${o}<h4>KONZENTRATION</h4>${k}<h4>LETZTE AKTIONEN</h4>${a}`;
+  }
+  _replaceHTML(result, content) {
+    content.innerHTML = result;
+    content.querySelectorAll("[data-aus]").forEach(b => b.addEventListener("click", ev => { ev.stopPropagation(); game.messages.get(b.dataset.aus)?.setFlag(ID, "aus", true); }));
+    content.querySelectorAll("[data-roll]").forEach(b => b.addEventListener("click", async ev => {
+      ev.stopPropagation();
+      const {SavingThrow} = await import("/modules/monks-tokenbar/apps/savingthrow.js");
+      await SavingThrow.onRollAbility(b.dataset.tok, game.messages.get(b.dataset.roll), true, {target: {closest: () => null}});
+    }));
+    content.querySelectorAll("[data-undo]").forEach(b => b.addEventListener("click", async ev => {
+      ev.stopPropagation();
+      const r = this._akt[Number(b.dataset.undo)], u = r?.m.flags["midi-qol"].undoDamage[r.i];
+      const actor = fromUuidSync(u?.actorUuid);
+      if (!actor) return ui.notifications.warn("Ziel nicht gefunden.");
+      await actor.update({"system.attributes.hp.value": u.oldHP, "system.attributes.hp.temp": u.oldTempHP});
+      await r.m.setFlag(ID, "undo." + r.i, true);
+    }));
+    content.querySelectorAll(".ki-akt").forEach(row => row.addEventListener("click", () => {
+      const m = this._akt[Number(row.dataset.n)]?.m;
+      const P = foundry.applications.sidebar?.apps?.ChatPopout;
+      if (m && P) new P({message: m}).render(true);
+    }));
+  }
+  _onPosition(pos) { super._onPosition?.(pos); localStorage.setItem("ki-dm-pult-pos", JSON.stringify({left: pos.left, top: pos.top, width: pos.width})); }
+}
+
+let pult = null;
+function oeffnePult() {
+  if (!game.user.isGM) return;
+  pult ??= new DmPult();
+  const pos = JSON.parse(localStorage.getItem("ki-dm-pult-pos") ?? "null");
+  pult.render({force: true, position: pos ?? {left: window.innerWidth - 430, top: 70}});
+}
+const neuZeichnen = foundry.utils.debounce(() => { if (pult?.rendered) pult.render(); }, 250);
+for (const h of ["createChatMessage", "updateChatMessage", "deleteChatMessage", "createActiveEffect", "deleteActiveEffect", "updateActiveEffect", "canvasReady"]) Hooks.on(h, neuZeichnen);
+Hooks.on("combatStart", () => oeffnePult());
+Hooks.on("updateCombat", (c, ch) => { if (ch.round === 1 && c.started) oeffnePult(); });
+Hooks.once("ready", () => { game.modules.get(ID).api = {pult: oeffnePult}; });

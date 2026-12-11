@@ -8,5 +8,7 @@ Kleine Foundry-VTT-Tischhilfen für dnd5e mit Midi-QOL und Monk's TokenBar:
 - Wurfwaffen: außerhalb der Reichweite automatisch geworfen, sonst Nahkampf
 - Zauberflächen als Umriss statt voller Fläche
 - BG3-HUD: Startgröße einmal pro Browser
+- Wurf/Nahkampf-Anzeige über dem Ziel
+- DM-Pult (nur DM, öffnet beim Kampfstart): offene Würfe, Konzentration, letzte Angriffe/Schäden mit Rückgängig
 
 Manifest: `https://github.com/dominiquelehmann1997-ops/foundry-ki-tisch/releases/latest/download/module.json`
