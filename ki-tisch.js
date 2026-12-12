@@ -436,7 +436,7 @@ class DmPult extends foundry.applications.api.ApplicationV2 {
     return `${CSS}${top}
       <h4>Offene Würfe${offen.length ? ` (${offen.length})` : ""}</h4>${o || '<div class="ki-leer">nichts offen</div>'}
       <h4>Konzentration</h4>${k ? `<div>${k}</div>` : '<div class="ki-leer">niemand</div>'}
-      <h4>Letzte Aktionen</h4>${a || '<div class="ki-leer">noch nichts</div>'}`;
+      <h4>Letzte Aktionen${game.settings.get("midi-qol", "ConfigSettings")?.undoWorkflow ? ` <a class="ki-btn" data-midiundo title="Letzte Aktion rückgängig (Midi: TP, Effekte, Ladungen)"><i class="fas fa-rotate-left"></i> letzte</a> <a class="ki-btn" data-undoliste title="Rückgängig-Liste (Midi): mehrere Aktionen, auch einen ganzen Zug"><i class="fas fa-list"></i> Liste</a>` : ""}</h4>${a || '<div class="ki-leer">noch nichts</div>'}`;
   }
   _replaceHTML(result, content) {
     content.innerHTML = result;
@@ -454,6 +454,11 @@ class DmPult extends foundry.applications.api.ApplicationV2 {
       await actor.update({"system.attributes.hp.value": u.oldHP, "system.attributes.hp.temp": u.oldTempHP});
       await m.setFlag(ID, "undo." + i, true);
     }));
+    // Midi-Undo (Einstellung "Undo Workflow"): letzte Aktion bzw. Liste. Token-Bewegungen erfasst Midi nicht.
+    content.querySelector("[data-midiundo]")?.addEventListener("click", async () => {
+      if (await foundry.applications.api.DialogV2.confirm({window: {title: "Rückgängig"}, content: "<p>Letzte Aktion zurücknehmen (TP, Effekte, Ladungen)?</p>", rejectClose: false})) await MidiQOL.undoMostRecentWorkflow();
+    });
+    content.querySelector("[data-undoliste]")?.addEventListener("click", () => MidiQOL.showUndoWorkflowApp?.() ?? MidiQOL.showUndoQueue());
     content.querySelectorAll(".ki-kopf[data-msg]").forEach(row => row.addEventListener("click", ev => {
       if (ev.target.closest("a")) return;
       const m = game.messages.get(row.dataset.msg), P = foundry.applications.sidebar?.apps?.ChatPopout;
