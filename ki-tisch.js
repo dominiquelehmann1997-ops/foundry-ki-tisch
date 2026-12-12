@@ -226,6 +226,45 @@ Hooks.once("ready", async () => {
   } catch (err) { console.warn(ID, "zielwahl", err); }
 });
 
+// Zielauswahl auf Foundry 14 / dnd5e 6 nachbessern (Runde 3):
+// - Sie öffnet sich immer und hängt neue Ziele an alte Foundry-Ziele an (releaseOthers:false) → alte Ziele vorher lösen,
+//   sonst trifft ein Einzelziel-Angriff zwei Ziele.
+// - Flächenzauber mit KI-Zusatzaktivität ohne Fläche (z.B. Stinking Cloud „Gift (Zugbeginn)“) landen sonst in der
+//   Token-Auswahl statt bei der Vorlage → sobald eine Aktivität eine Fläche hat, keine Zielauswahl.
+Hooks.once("ready", async () => {
+  if (!game.modules.get("bg3-hud-dnd5e")?.active) return;
+  try {
+    const P = Object.getPrototypeOf(ui.BG3HOTBAR?.targetSelectorManager ?? {});
+    if (P?.select && !P._kiSel) {
+      const orig = P.select;
+      P.select = function (args) {
+        if (!this.isActive) for (const t of [...game.user.targets]) t.setTarget(false, {releaseOthers: false});
+        return orig.call(this, args);
+      };
+      P._kiSel = true;
+    }
+    const {DnD5eTargetingRules: R} = await import("/modules/bg3-hud-dnd5e/scripts/utils/DnD5eTargetingRules.js");
+    if (R?.needsTargeting && !R._kiOrig) {
+      R._kiOrig = R.needsTargeting;
+      R.needsTargeting = function (args) {
+        const acts = args?.activity ? [args.activity] : (args?.item?.system?.activities?.contents ?? []);
+        if (acts.some(a => a?.target?.template?.type)) return false;
+        return R._kiOrig.call(this, args);
+      };
+    }
+  } catch (err) { console.warn(ID, "zielwahl-fix", err); }
+});
+
+// Automated Animations startet bei jeder Aktivität eines Flächenzaubers (Wirken, Zugbeginn-Rettungswurf, Versetzen,
+// Schaden) die Dauer-Animation neu → Nebel/Mondstrahl stapeln sich. Aktivitäten ohne eigene Fläche hängen sie dabei an
+// irgendeine andere Vorlage (z.B. Midis Hilfsvorlage von Spirit Guardians). Läuft dieselbe Datei schon an derselben
+// Fläche oder vom selben Zauber, die neue nicht starten.
+Hooks.on("preCreateSequencerEffect", d => {
+  if (!d?.persist || typeof d.file !== "string") return;
+  const gleich = e => e.data?.persist && e.data.file === d.file && (e.data.source === d.source || (d.origin && e.data.origin === d.origin));
+  if ((Sequencer.EffectManager.effects ?? []).some(gleich)) return false;
+});
+
 // Namen in BG3-Feldern auf bis zu zwei Zeilen umbrechen statt mit "…" abschneiden (DM und Spieler).
 // ponytail: feste Werte, kein Setting.
 Hooks.once("ready", () => {
@@ -479,7 +518,8 @@ Hooks.on("updateChatMessage", (msg, change) => {
 });
 
 /* ---------- 10. BG3-Leiste: Aktion abhaken ---------- */
-// Midi setzt Bonusaktion/Reaktion als Status (Einstellung "Display status icon"), die BG3-Leiste zeigt das an.
+// Midi setzt Bonusaktion/Reaktion als Status (Effekt-IDs unten). Die BG3-Leiste koppelt das auf Foundry 14 / dnd5e 6
+// selbst nicht mehr (thirdPartyCompat), deshalb gleichen wir Bonus/Reaktion hier mit ab.
 // Für die Aktion merken wir uns die Runde am Akteur; stimmt sie mit der laufenden Runde überein, gilt sie als verbraucht.
 const rundeKey = () => game.combat?.started ? `${game.combat.id}.${game.combat.round}` : null;
 Hooks.on("midi-qol.RollComplete", async wf => {
@@ -490,10 +530,13 @@ Hooks.on("midi-qol.RollComplete", async wf => {
   } catch (err) { console.warn(ID, "aktion", err); }
 });
 function aktionSync(fc = ui.BG3HUD_APP?.components?.filters) {
-  const btn = fc?.getAllFilterButtons?.().find(f => f.data.id === "action");
-  if (!btn || typeof fc._syncFilterUsedState !== "function") return;
-  const key = rundeKey();
-  fc._syncFilterUsedState(btn, !!key && fc.actor?.getFlag(ID, "aktion") === key);
+  const btns = fc?.getAllFilterButtons?.();
+  if (!btns || typeof fc._syncFilterUsedState !== "function") return;
+  const by = id => btns.find(f => f.data.id === id) ?? null, key = rundeKey();
+  const effs = fc.actor?.effects?.contents ?? [];
+  fc._syncFilterUsedState(by("action"), !!key && fc.actor?.getFlag(ID, "aktion") === key);
+  fc._syncFilterUsedState(by("bonus"), effs.some(e => e.id === "dnd5ebonusaction"));
+  fc._syncFilterUsedState(by("reaction"), effs.some(e => e.id === "dnd5ereaction000"));
 }
 Hooks.once("ready", async () => {
   if (!game.modules.get("bg3-hud-dnd5e")?.active) return;
@@ -504,4 +547,4 @@ Hooks.once("ready", async () => {
     C.prototype.syncUsedActionFilters = function (...args) { const r = orig.apply(this, args); aktionSync(this); return r; };
   } catch (err) { console.warn(ID, "aktionSync", err); }
 });
-for (const h of ["updateActor", "updateCombat", "controlToken"]) Hooks.on(h, () => setTimeout(() => aktionSync(), 50));
+for (const h of ["updateActor", "updateCombat", "controlToken", "createActiveEffect", "deleteActiveEffect"]) Hooks.on(h, () => setTimeout(() => aktionSync(), 50));
