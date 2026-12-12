@@ -568,6 +568,8 @@ const fallenHover = foundry.utils.throttle(ev => {
   if (!canvas?.ready || (gm && canvas.activeLayer === canvas.regions)) return fallenTip?.remove();
   const p = ev.getLocalPosition(canvas.stage), zeilen = [];
   for (const r of canvas.scene.regions) {
+    const feld = r.flags?.[ID]?.feld; // Schlachtfeld-Felder (Abschnitt 12): für alle sichtbar
+    if (feld) { if (r.testPoint({x: p.x, y: p.y, elevation: 0})) zeilen.push(`<b>${r.name}</b>${feld.hinweis ? `<br><i>${feld.hinweis}</i>` : ""}`); continue; }
     let fs = r.behaviors.filter(b => b.flags?.world?.kiFalle);
     if (!gm) fs = r.visibility === CONST.REGION_VISIBILITY.ALWAYS ? fs.filter(b => !b.disabled && b.flags.world.kiFalle.sichtbar) : [];
     if (!fs.length || !r.testPoint({x: p.x, y: p.y, elevation: 0})) continue;
@@ -587,3 +589,218 @@ Hooks.on("canvasReady", () => {
   canvas.app.view.addEventListener("pointerleave", () => fallenTip?.remove());
 });
 Hooks.on("canvasTearDown", () => fallenTip?.remove());
+
+/* ---------- 12. Schlachtfeld-Aktionen und Boss-Ankündigungen ---------- */
+// Auswahl beim Kampfstart (api.kampf, Makro "KI – Kampf starten/beenden v2").
+// Allgemeine Aktionen: Ankündigung ganz am Anfang von Runde 2, Auflösung am Anfang von Runde 3, die nächste ab Runde 4 usw.
+// Bosse: Ankündigung am Ende ihres Zugs, Auflösung am Anfang ihres nächsten Zugs (Reihenfolge aus der Liste).
+// Geplante Aktionen und Bosse der Session stehen am Akteur "KI – Umgebung (Fallen & Gefahren)": flags.world.schlachtfeld
+//   = {sitzung, aktionen: [Aktion], bosse: [{id, token, wiederholen, aktionen: [Aktion]}]}
+// Aktion = {id, name, tell, loesung, img?, farbe?, felder?: {anzahl, radius, platz: "sc"|"klick"|"nahe:Token:ft"},
+//   teile: [{ziel?: "felder"|"alle"|"alle-sc"|"niedrigste:wis"|"radius:Token:ft"|"ausserhalb:Token:ft:max",
+//            save?: {ability, dc}, schaden?: {formula, type}, onSave?: "half"|"none", status?, dauer?, overtime?, infektion?}],
+//   heilen?: {wen, formula}, spawn?: {actor}, notiz?, bleibt?: "Hinweis für liegen bleibende Felder"}
+const UMGEBUNG = "KI – Umgebung (Fallen & Gefahren)";
+const SF_ALLGEMEIN = [
+  {id: "a-steinschlag", name: "Steinschlag", tell: "Staub rieselt von oben, über zwei Stellen knirscht es hörbar.", loesung: "Felder verlassen.",
+    felder: {anzahl: 2, radius: 5, platz: "sc"}, teile: [{save: {ability: "dex", dc: 12}, schaden: {formula: "2d10", type: "bludgeoning"}}], bleibt: "Geröll: schwieriges Gelände"},
+  {id: "a-feuer", name: "Feuer greift über", tell: "Funken springen über, an zwei Stellen beginnt es zu glimmen.", loesung: "Felder verlassen oder löschen (Aktion, Wasser/Decke).",
+    felder: {anzahl: 2, radius: 5, platz: "sc"}, teile: [{save: {ability: "dex", dc: 12}, schaden: {formula: "2d10", type: "fire"}}], bleibt: "Brennt: wer hineingeht, nimmt Feuerschaden (DM)"},
+  {id: "a-einbruch", name: "Boden bricht ein", tell: "Der Boden unter euch knackt, ein Riss läuft durch die Mitte.", loesung: "Feld verlassen.",
+    felder: {anzahl: 1, radius: 10, platz: "sc"}, teile: [{save: {ability: "dex", dc: 13}, schaden: {formula: "2d10", type: "bludgeoning"}, onSave: "none", status: "prone"}], bleibt: "Loch: schwieriges Gelände"},
+  {id: "a-dunst", name: "Giftiger Dunst", tell: "Ein grünlicher Schleier kriecht über den Boden und sammelt sich.", loesung: "Feld verlassen, Wind/Windstoß.",
+    felder: {anzahl: 1, radius: 10, platz: "sc"}, teile: [{save: {ability: "con", dc: 12}, schaden: {formula: "2d10", type: "poison"}, status: "poisoned"}], bleibt: "Dunst: leicht verschleiert"},
+  {id: "a-blitz", name: "Blitzeinschlag", tell: "Die Haare stellen sich auf, an zwei Stellen knistert die Luft.", loesung: "Felder verlassen.",
+    felder: {anzahl: 2, radius: 5, platz: "sc"}, teile: [{save: {ability: "dex", dc: 14}, schaden: {formula: "4d10", type: "lightning"}}]},
+  {id: "a-flut", name: "Flutwelle", tell: "Wasser rauscht heran, eine Welle türmt sich auf.", loesung: "Feld verlassen, sich festhalten (Athletik).",
+    felder: {anzahl: 1, radius: 15, platz: "sc"}, teile: [{save: {ability: "str", dc: 12}, schaden: {formula: "2d10", type: "bludgeoning"}, onSave: "none", status: "prone"}]},
+  {id: "a-beben", name: "Riesenstampfen", tell: "Der Boden bebt unter schweren Schritten, Steinchen tanzen.", loesung: "Festhalten, Akrobatik, nicht auf erhöhtem Grund stehen.",
+    teile: [{ziel: "alle", save: {ability: "dex", dc: 12}, onSave: "none", status: "prone"}]},
+  {id: "a-verstaerkung", name: "Verstärkung", tell: "Rufe und Schritte nähern sich, mehr kommen.", loesung: "Den Zugang blockieren oder den Rufer ausschalten.",
+    teile: [], notiz: "Zwei weitere Gegner kommen am Rand ins Bild (DM setzt sie)."}
+];
+const sfDaten = () => game.actors.getName(UMGEBUNG)?.flags?.world?.schlachtfeld ?? {};
+const sfAktion = id => [...(sfDaten().aktionen ?? []), ...SF_ALLGEMEIN].find(a => a.id === id);
+const sfIstGM = () => game.users.activeGM?.isSelf;
+const sfFlüstern = content => ChatMessage.create({content, whisper: ChatMessage.getWhisperRecipients("GM")});
+const sfSC = combat => combat.combatants.filter(c => c.token?.object && c.actor?.type === "character").map(c => c.token.object);
+const sfToken = (n, combat) => combat.combatants.find(c => c.token?.name?.includes(n))?.token?.object ?? canvas.tokens.placeables.find(t => t.name.includes(n));
+const sfAbstand = (a, b) => canvas.grid.measurePath([a.center, b.center]).distance;
+const sfFelderVon = (a, combat) => canvas.scene.regions.filter(r => r.flags?.[ID]?.feld?.aktion === a.id && r.flags[ID].feld.combat === combat.id);
+function sfTeilText(t) {
+  const ab = CONFIG.DND5E.abilities[t.save?.ability]?.label ?? "";
+  const was = [t.save ? `${ab} SG ${t.save.dc}` : "ohne Rettungswurf", t.schaden ? `${t.schaden.formula} ${CONFIG.DND5E.damageTypes[t.schaden.type]?.label ?? t.schaden.type}${t.save && (t.onSave ?? "half") === "half" ? " (halb)" : ""}` : "",
+    t.status ? CONFIG.statusEffects.find(s => s.id === t.status)?.name ?? t.status : "", t.infektion ? "Infektionsereignis" : ""].filter(Boolean).map(s => game.i18n.localize(s)).join(", ");
+  const [art, n, ft] = (t.ziel ?? "felder").split(":");
+  const wer = {felder: "in den Feldern", alle: "alle im Kampf", "alle-sc": "alle SCs", niedrigste: `SC mit niedrigster ${CONFIG.DND5E.abilities[n]?.label ?? n}`,
+    radius: `bis ${ft} ft um ${n}`, ausserhalb: `weiter als ${ft} ft von ${n}`}[art] ?? t.ziel;
+  return `${wer}: ${was}`;
+}
+const sfInfo = a => [...(a.teile ?? []).map(sfTeilText), a.heilen ? `${a.heilen.wen} heilen ${a.heilen.formula}` : "", a.spawn ? `leere Felder: ${a.spawn.actor}` : "", a.notiz ?? ""].filter(Boolean).join("<br>");
+
+async function sfFelder(a, combat) {
+  const f = a.felder; if (!f) return [];
+  const gs = canvas.grid.size, dist = canvas.grid.distance, punkte = [];
+  if (f.platz === "klick") {
+    for (let i = 0; i < f.anzahl; i++) {
+      ui.notifications.info(`${a.name}: Stelle ${i + 1}/${f.anzahl} auf der Karte anklicken`);
+      punkte.push(await new Promise(res => canvas.stage.once("pointerdown", ev => res(ev.getLocalPosition(canvas.stage)))));
+    }
+  } else if (f.platz?.startsWith("nahe:")) {
+    const [, n, ft] = f.platz.split(":"), t = sfToken(n, combat) ?? sfSC(combat)[0];
+    for (let i = 0; i < f.anzahl; i++) { const w = Math.random() * 2 * Math.PI, d = (0.4 + 0.6 * Math.random()) * Number(ft) / dist * gs; punkte.push(canvas.grid.getCenterPoint({x: t.center.x + Math.cos(w) * d, y: t.center.y + Math.sin(w) * d})); }
+  } else {
+    const sc = sfSC(combat).sort(() => Math.random() - 0.5);
+    for (let i = 0; i < f.anzahl; i++) punkte.push(sc.length ? {...sc[i % sc.length].center} : {...canvas.dimensions.rect.center});
+  }
+  return canvas.scene.createEmbeddedDocuments("Region", punkte.map(p => ({name: `⚠ ${a.name}`, color: a.farbe ?? "#9b30ff", visibility: CONST.REGION_VISIBILITY.ALWAYS,
+    shapes: [{type: "circle", x: p.x, y: p.y, radius: f.radius / dist * gs}], flags: {[ID]: {feld: {aktion: a.id, combat: combat.id, hinweis: a.tell}}}})));
+}
+
+function sfZiele(t, combat, felder) {
+  const alle = combat.combatants.map(c => c.token?.object).filter(o => o && !o.document.hidden && (o.actor?.system.attributes?.hp?.value ?? 1) > 0);
+  const z = t.ziel ?? "felder";
+  if (z === "felder") return alle.filter(o => felder.some(r => r.testPoint({x: o.center.x, y: o.center.y, elevation: o.document.elevation})));
+  if (z === "alle") return alle;
+  if (z === "alle-sc") return sfSC(combat);
+  if (z.startsWith("niedrigste:")) { const ab = z.split(":")[1]; return sfSC(combat).sort((x, y) => x.actor.system.abilities[ab].value - y.actor.system.abilities[ab].value).slice(0, 1); }
+  const [art, n, ft, max = 999] = z.split(":"), q = sfToken(n, combat);
+  if (!q) return [];
+  return alle.filter(o => o !== q && (art === "radius" ? sfAbstand(q, o) <= Number(ft) : sfAbstand(q, o) > Number(ft) && sfAbstand(q, o) <= Number(max)));
+}
+
+// Pro Ziel ein eigener Midi-Ablauf: Mehrere Monk-Anfragen in einem Ablauf blieben im Test hängen (2026-12-12).
+// SCs nacheinander (eine offene Anfrage je Spieler), NSCs parallel (würfeln automatisch). Schaden einmal für alle.
+async function sfTeil(t, a, ziele) {
+  if (!ziele.length) return [];
+  const umg = game.actors.getName(UMGEBUNG), st = CONFIG.statusEffects.find(s => s.id === t.status);
+  const eff = t.status ? {name: `${a.name}: ${game.i18n.localize(st?.name ?? t.status)}`, img: st?.img, statuses: [t.status], transfer: false,
+    duration: {seconds: t.dauer ?? 60}, changes: t.overtime ? [{key: "flags.midi-qol.OverTime", mode: 0, value: t.overtime}] : []} : null;
+  if (!t.save) { // ohne Rettungswurf: Zustand direkt
+    if (eff) for (const o of ziele) await o.actor.createEmbeddedDocuments("ActiveEffect", [{...eff, origin: umg?.uuid}]);
+    return ziele;
+  }
+  const dmg = t.schaden ? await new Roll(t.schaden.formula).evaluate() : null;
+  if (dmg) await dmg.toMessage({speaker: {alias: a.name}, flavor: `${a.name}: Schaden (${game.i18n.localize(CONFIG.DND5E.damageTypes[t.schaden.type]?.label ?? t.schaden.type)})`});
+  const eins = async o => {
+    const aid = foundry.utils.randomID(), eid = foundry.utils.randomID();
+    const item = new CONFIG.Item.documentClass({name: a.name, type: "feat", img: a.img ?? "icons/magic/nature/root-vine-entangled-hands.webp", effects: eff ? [{...eff, _id: eid}] : [],
+      system: {activities: {[aid]: {_id: aid, type: "save", name: "Rettungswurf", save: {ability: [t.save.ability], dc: {calculation: "", formula: String(t.save.dc)}},
+        damage: {onSave: t.onSave ?? "half", parts: dmg ? [{custom: {enabled: true, formula: String(dmg.total)}, types: [t.schaden.type]}] : []},
+        effects: eff ? [{_id: eid, onSave: false}] : [], target: {affects: {type: "creature"}}}}}}, {parent: umg});
+    const wf = await MidiQOL.completeActivityUse(item.system.activities.get(aid), {midiOptions: {targetUuids: [o.document.uuid], ignoreUserTargets: true}});
+    return wf?.failedSaves?.size ? o : null;
+  };
+  const spieler = ziele.filter(o => o.actor?.hasPlayerOwner), rest = ziele.filter(o => !o.actor?.hasPlayerOwner);
+  const fail = await Promise.all(rest.map(eins));
+  for (const o of spieler) fail.push(await eins(o));
+  return fail.filter(Boolean);
+}
+
+async function sfAnkuendigen(a, combat, wer) {
+  await ChatMessage.create({speaker: {alias: wer ?? "Schlachtfeld"}, content: `<p><b>⚠</b> <i>${a.tell}</i></p>`});
+  await sfFelder(a, combat);
+  await sfFlüstern(`<b>⚡ ${a.name}</b> (${wer ? `Anfang des nächsten Zugs von ${wer}` : "Anfang der nächsten Runde"})<br><b>Lösung:</b> ${a.loesung}<br>${sfInfo(a)}`);
+}
+
+async function sfAufloesen(a, combat) {
+  const felder = sfFelderVon(a, combat);
+  const wahl = await foundry.applications.api.DialogV2.wait({window: {title: `⚡ ${a.name}`}, position: {width: 400},
+    content: `<p><b>Lösung:</b> ${a.loesung}</p><p>${sfInfo(a)}</p>`, rejectClose: false,
+    buttons: [{action: "los", label: "Auslösen", icon: "fa-solid fa-bolt", default: true}, {action: "nein", label: "Abgewendet", icon: "fa-solid fa-shield"}]});
+  if (wahl !== "los") { await canvas.scene.deleteEmbeddedDocuments("Region", felder.map(r => r.id)); return sfFlüstern(`⚡ <b>${a.name}</b>: abgewendet.`); }
+  for (const t of a.teile ?? []) {
+    const fail = await sfTeil(t, a, sfZiele(t, combat, felder));
+    if (t.infektion && fail.length) await sfFlüstern(`🍄 <b>${a.name}</b>: Infektionsereignis verfehlt, +1 Sporenstufe: ${fail.map(o => o.name).join(", ")}`);
+  }
+  if (a.heilen) for (const c of combat.combatants.filter(c => c.token?.name?.includes(a.heilen.wen) && c.actor)) {
+    const r = await new Roll(a.heilen.formula).evaluate();
+    await c.actor.applyDamage([{value: r.total, type: "healing"}]);
+    await sfFlüstern(`💚 ${c.name} heilt ${r.total} (${a.name})`);
+  }
+  if (a.spawn) {
+    const akt = game.actors.getName(a.spawn.actor);
+    const freund = canvas.tokens.placeables.filter(o => o.actor?.type === "character" || o.document.disposition === CONST.TOKEN_DISPOSITIONS.FRIENDLY);
+    for (const r of felder.filter(r => !freund.some(o => r.testPoint({x: o.center.x, y: o.center.y, elevation: o.document.elevation})))) {
+      if (!akt) break;
+      const s = r.shapes[0], td = await akt.getTokenDocument({x: s.x - canvas.grid.size / 2, y: s.y - canvas.grid.size / 2});
+      const [neu] = await canvas.scene.createEmbeddedDocuments("Token", [td.toObject()]);
+      const [k] = await combat.createEmbeddedDocuments("Combatant", [{tokenId: neu.id, sceneId: canvas.scene.id, actorId: akt.id}]);
+      await combat.rollInitiative([k.id]);
+    }
+  }
+  if (a.notiz) await sfFlüstern(`⚡ <b>${a.name}</b>: ${a.notiz}`);
+  if (a.bleibt) for (const r of felder) await r.update({[`flags.${ID}.feld.hinweis`]: a.bleibt});
+  else await canvas.scene.deleteEmbeddedDocuments("Region", felder.map(r => r.id));
+}
+
+Hooks.on("updateCombat", async (combat, ch) => {
+  if (!sfIstGM() || !combat.started || !("turn" in ch || "round" in ch)) return;
+  const sf = combat.getFlag(ID, "sf"); if (!sf) return;
+  const neu = {}, tun = []; // Zustand zuerst speichern, dann ausführen (sonst doppelt, solange das DM-Fenster offen ist)
+  // Bosse: Zugende des vorigen Kämpfers, dann Zuganfang des aktuellen
+  const vorher = combat.combatants.get(combat.previous?.combatantId), jetzt = combat.combatant;
+  for (const b of (sfDaten().bosse ?? []).filter(b => sf.bosse?.includes(b.id))) {
+    const st = foundry.utils.deepClone(sf.boss?.[b.id] ?? {n: 0, offen: null});
+    if (vorher?.token?.name?.includes(b.token) && vorher.id !== jetzt?.id) {
+      st.n++;
+      const a = b.aktionen[b.wiederholen ? (st.n - 1) % b.aktionen.length : st.n - 1];
+      if (a && !st.offen) { st.offen = a.id; tun.push(() => sfAnkuendigen(a, combat, vorher.name)); }
+    }
+    if (jetzt?.token?.name?.includes(b.token) && st.offen) {
+      const a = b.aktionen.find(x => x.id === st.offen); st.offen = null;
+      if (a) tun.unshift(() => sfAufloesen(a, combat));
+    }
+    neu[`boss.${b.id}`] = st;
+  }
+  // Allgemeine/geplante Aktionen: Runde 2 Ankündigung, Runde 3 Auflösung, Runde 4 die nächste ...
+  if ("round" in ch && combat.round >= 2 && combat.round > (sf.runde ?? 1)) {
+    neu.runde = combat.round;
+    const r = combat.round - 2, liste = sf.aktionen ?? [];
+    const a = sfAktion(liste[Math.floor(r / 2)]);
+    if (a) tun.push(() => r % 2 ? sfAufloesen(a, combat) : sfAnkuendigen(a, combat));
+  }
+  if (!Object.keys(neu).length) return;
+  await combat.update(Object.fromEntries(Object.entries(neu).map(([k, v]) => [`flags.${ID}.sf.${k}`, v])));
+  for (const f of tun) try { await f(); } catch (err) { console.error(ID, "Schlachtfeld", err); ui.notifications.error(`Schlachtfeld-Aktion: ${err.message}`); }
+});
+Hooks.on("deleteCombat", combat => {
+  if (!sfIstGM() || !canvas.scene) return;
+  const ids = canvas.scene.regions.filter(r => r.flags?.[ID]?.feld?.combat === combat.id).map(r => r.id);
+  if (ids.length) canvas.scene.deleteEmbeddedDocuments("Region", ids);
+});
+
+// Kampfstart mit Auswahlfenster: wer kämpft mit, welche Schlachtfeld-Aktionen. Kampf läuft → v1 (Rückfrage, beenden, Fernbedienung).
+async function kampf() {
+  const v1 = game.macros.getName("KI – Kampf starten/beenden");
+  if (game.combat) return v1.execute();
+  const toks = canvas.tokens.placeables.filter(t => t.actor);
+  if (!toks.length) return ui.notifications.warn("Keine Tokens auf der Szene.");
+  const esc = foundry.utils.escapeHTML, d = sfDaten();
+  const sc = t => t.actor.type === "character" && t.actor.hasPlayerOwner;
+  const feind = t => t.document.disposition === CONST.TOKEN_DISPOSITIONS.HOSTILE;
+  const vor = t => sc(t) || t.controlled || (feind(t) && !t.document.hidden);
+  const box = (name, an, inhalt) => `<label style="display:flex;gap:6px;align-items:center"><input type="checkbox" name="${name}" ${an ? "checked" : ""}>${inhalt}</label>`;
+  const zeile = t => box(t.id, vor(t), `<img src="${t.document.texture.src}" width="28" height="28" style="border:0">${esc(t.name)}${t.document.hidden ? " <i>(versteckt)</i>" : ""}`);
+  const akt = a => box(`sf__${a.id}`, false, `<span title="${esc(a.tell)}">${esc(a.name)}</span>`);
+  const bosse = (d.bosse ?? []).filter(b => toks.some(t => t.name.includes(b.token)));
+  const teile = [["Spielercharaktere", toks.filter(sc).map(zeile)], ["Gegner", toks.filter(t => !sc(t) && feind(t)).map(zeile)], ["Andere", toks.filter(t => !sc(t) && !feind(t)).map(zeile)],
+    ["Boss-Ankündigungen (Ende Zug → Anfang nächster Zug)", bosse.map(b => box(`boss__${b.id}`, true, `${esc(b.token)}: ${b.aktionen.map(a => esc(a.name)).join(" → ")}${b.wiederholen ? " → …" : ""}`))],
+    [`Schlachtfeld-Aktionen ${esc(d.sitzung ?? "")} (geplant)`, (d.aktionen ?? []).map(akt)], ["Schlachtfeld-Aktionen (allgemein)", SF_ALLGEMEIN.map(akt)]];
+  const wahl = await foundry.applications.api.DialogV2.prompt({window: {title: "Wer kämpft mit?"}, position: {width: 420},
+    content: `<div style="max-height:65vh;overflow:auto">${teile.filter(g => g[1].length).map(([n, l]) => `<h4>${n}</h4>${l.join("")}`).join("")}
+      <p><small>Erste Schlachtfeld-Aktion: Ankündigung ganz am Anfang von Runde 2, Auflösung Anfang Runde 3, dann die nächste.</small></p></div>`,
+    ok: {label: "Kampf starten", callback: (ev, btn) => new foundry.applications.ux.FormDataExtended(btn.form).object}, rejectClose: false});
+  if (!wahl) return;
+  const ids = toks.filter(t => wahl[t.id]).map(t => t.id);
+  if (!ids.length) return ui.notifications.warn("Niemand ausgewählt.");
+  canvas.tokens.releaseAll();
+  for (const t of toks) if (ids.includes(t.id) && !sc(t)) t.control({releaseOthers: false});
+  await v1.execute(); // nimmt Markierte + alle SCs, würfelt NSC-Initiative, startet automatisch
+  const c = game.combat; if (!c) return;
+  const raus = c.combatants.filter(k => !ids.includes(k.tokenId));
+  if (raus.length) await c.deleteEmbeddedDocuments("Combatant", raus.map(k => k.id));
+  const sf = {aktionen: Object.keys(wahl).filter(k => k.startsWith("sf__") && wahl[k]).map(k => k.slice(4)), bosse: Object.keys(wahl).filter(k => k.startsWith("boss__") && wahl[k]).map(k => k.slice(6))};
+  if (sf.aktionen.length || sf.bosse.length) await c.setFlag(ID, "sf", sf);
+}
+Hooks.once("ready", () => Object.assign(game.modules.get(ID).api ??= {}, {kampf}));
