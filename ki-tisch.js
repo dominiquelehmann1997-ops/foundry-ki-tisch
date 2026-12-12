@@ -4,7 +4,11 @@
 // 3. Der DC einer solchen Anfrage wird an den Wurf weitergegeben (Midi weiß dann "misslungen", z.B. für Psi-Bolstered Knack).
 // 4. Wurfwaffen: außerhalb der Nahkampf-Reichweite automatisch "geworfen", sonst Nahkampf – kein Auswahlfenster.
 // 5. Zauberflächen (Midi/dnd5e) werden als Umriss statt als volle Fläche gezeichnet.
-// 6. BG3-HUD bekommt einmal pro Browser eine Startgröße; beim DM brechen Feldnamen auf zwei Zeilen um.
+// 6. BG3-HUD bekommt einmal pro Browser eine Startgröße und die eingebaute Zielauswahl; Feldnamen brechen auf zwei Zeilen um.
+// 7. DM-Pult.
+// 8. Zauberflächen: Farbe je Zauberer, durchsichtiger, Name „Zauber (Zauberer)“ in der Mitte.
+// 9. Treffer/Verfehlt groß über dem Ziel, für alle sichtbar.
+// 10. BG3-Leiste: Filter „Aktion“ wird nach einer Aktion im eigenen Zug abgehakt (Bonus/Reaktion macht Midi).
 const ID = "ki-tisch";
 
 Hooks.once("init", () => {
@@ -24,6 +28,12 @@ Hooks.once("init", () => {
     scope: "world", config: true, type: Number, default: 100
   });
   game.settings.register(ID, "hudScaleDone", {scope: "client", config: false, type: Number, default: 0});
+  game.settings.register(ID, "zielwahlDone", {scope: "client", config: false, type: Boolean, default: false});
+  game.settings.register(ID, "flaechenDeckkraft", {
+    name: "Zauberflächen: Deckkraft (%)",
+    hint: "Wie kräftig Zauberflächen gefüllt werden. Foundry-Standard 50.",
+    scope: "world", config: true, type: Number, default: 25
+  });
 });
 
 /* ---------- 1. Dialoge mittig ---------- */
@@ -178,9 +188,19 @@ Hooks.once("ready", () => {
 });
 
 /* ---------- 5. Zauberflächen als Umriss ---------- */
+// Farbe je Zauberer statt Spielerfarbe; Gegner rot.
+// ponytail: Namen fest verdrahtet; neuer SC = Zeile ergänzen
+const FARBEN = {Silas: "#ff8c1a", Koryn: "#1ec8c8", Thormyl: "#9b59ff", Baldrek: "#9fd8ff"};
+const zaubererVon = data => fromUuidSync(data.flags?.["midi-qol"]?.actorUuid ?? "") ?? fromUuidSync(data.flags?.dnd5e?.item ?? "")?.actor ?? null;
 Hooks.on("preCreateRegion", (doc, data) => {
-  if (!game.settings.get(ID, "flaechenUmriss")) return;
-  if (data.flags?.["midi-qol"] || data.flags?.dnd5e?.item) doc.updateSource({highlightMode: "shapes"});
+  if (!data.flags?.["midi-qol"] && !data.flags?.dnd5e?.item) return;
+  const upd = {};
+  if (game.settings.get(ID, "flaechenUmriss")) upd.highlightMode = "shapes";
+  const a = zaubererVon(data);
+  const sc = a && Object.keys(FARBEN).find(n => a.name.includes(n));
+  if (sc) upd.color = FARBEN[sc];
+  else if (a && !a.hasPlayerOwner) upd.color = "#d23c3c";
+  doc.updateSource(upd);
 });
 
 /* ---------- 6. BG3-HUD Startgröße ---------- */
@@ -194,10 +214,22 @@ Hooks.once("ready", async () => {
   } catch (err) { console.warn(ID, "hudScale", err); }
 });
 
-// Nur beim DM: Namen in BG3-Feldern auf bis zu zwei Zeilen umbrechen statt mit "…" abschneiden.
-// ponytail: feste Werte, kein Setting – Spielerleisten bleiben unverändert.
+// Eingebaute Zielauswahl der BG3-Leiste einmal pro Browser einschalten: ohne Ziele öffnet sie sich beim Wirken,
+// mit vorher gewählten Zielen wird sie übersprungen. Reichweitenprüfung aus (meldete 5 ft als „out of range“).
+Hooks.once("ready", async () => {
+  if (!game.modules.get("bg3-hud-core")?.active || game.settings.get(ID, "zielwahlDone")) return;
+  try {
+    await game.settings.set("bg3-hud-core", "enableTargetSelector", true);
+    await game.settings.set("bg3-hud-core", "skipSelectorWithValidTarget", true);
+    await game.settings.set("bg3-hud-core", "enableRangeChecking", false);
+    await game.settings.set(ID, "zielwahlDone", true);
+  } catch (err) { console.warn(ID, "zielwahl", err); }
+});
+
+// Namen in BG3-Feldern auf bis zu zwei Zeilen umbrechen statt mit "…" abschneiden (DM und Spieler).
+// ponytail: feste Werte, kein Setting.
 Hooks.once("ready", () => {
-  if (!game.user.isGM || !game.modules.get("bg3-hud-core")?.active) return;
+  if (!game.modules.get("bg3-hud-core")?.active) return;
   const s = document.createElement("style");
   s.id = "ki-tisch-bg3-namen";
   s.textContent = `body #bg3-hotbar-container[data-item-name="true"] .hotbar-item-name{
@@ -212,17 +244,20 @@ Hooks.once("ready", () => {
 // Öffnet beim Kampfstart; manuell: game.modules.get("ki-tisch").api.pult()
 
 // Beim Würfelnden (Spieler oder DM): Ziele und Treffer an die Midi-Karte hängen, damit der DM sie sieht.
-Hooks.on("midi-qol.RollComplete", async wf => {
+async function angriffMerken(wf) {
   try {
     if (!wf?.attackRoll) return;
     const card = wf.itemCardUuid ? fromUuidSync(wf.itemCardUuid) : game.messages.get(wf.itemCardId);
     if (!card?.canUserModify?.(game.user, "update")) return;
     await card.setFlag(ID, "angriff", {
       total: wf.attackTotal, krit: !!wf.isCritical, patzer: !!wf.isFumble,
-      ziele: [...(wf.targets ?? [])].map(t => ({name: t.name, ac: t.actor?.system?.attributes?.ac?.value ?? null, treffer: wf.hitTargets?.has?.(t) ?? false}))
+      ziele: [...(wf.targets ?? [])].map(t => ({name: t.name, uuid: t.document?.uuid ?? t.uuid, ac: t.actor?.system?.attributes?.ac?.value ?? null, treffer: wf.hitTargets?.has?.(t) ?? false}))
     });
   } catch (err) { console.warn(ID, "angriff", err); }
-});
+}
+// Früh (nach dem Angriffswurf) für die Treffer-Anzeige, spät noch einmal, falls Midi Treffer nachträglich ändert.
+Hooks.on("midi-qol.AttackRollComplete", angriffMerken);
+Hooks.on("midi-qol.RollComplete", angriffMerken);
 
 const DMG = {slashing: "Hieb", piercing: "Stich", bludgeoning: "Wucht", fire: "Feuer", cold: "Kälte", lightning: "Blitz", thunder: "Schall", poison: "Gift", acid: "Säure", necrotic: "nekrotisch", radiant: "gleißend", force: "Energie", psychic: "psychisch", healing: "Heilung", temphp: "temp. TP"};
 const ABIL = {str: "STÄ", dex: "GES", con: "KON", int: "INT", wis: "WEI", cha: "CHA"};
@@ -401,3 +436,72 @@ for (const h of ["createChatMessage", "updateChatMessage", "deleteChatMessage", 
 Hooks.on("combatStart", () => oeffnePult());
 Hooks.on("updateCombat", (c, ch) => { if (ch.round === 1 && c.started) oeffnePult(); });
 Hooks.once("ready", () => { game.modules.get(ID).api = {pult: oeffnePult}; });
+
+/* ---------- 8. Zauberflächen: Deckkraft und Name ---------- */
+const flaechenNamen = new Map(); // regionId -> PIXI.Text
+function flaecheAuffrischen(region) {
+  const d = region.document, f = d.flags?.["midi-qol"];
+  if (!f?.actorUuid) return;
+  const alpha = Math.clamp((game.settings.get(ID, "flaechenDeckkraft") ?? 25) / 100, 0, 1);
+  for (const c of canvas.regions.children) for (const m of c.children ?? []) if (m.region === region) m.alpha = alpha;
+  const a = fromUuidSync(f.actorUuid), item = fromUuidSync(f.itemUuid ?? "");
+  const text = `${item?.name ?? d.name.replace(/ \[.*\]$/, "")}${a ? ` (${short(a.name)})` : ""}`;
+  let t = flaechenNamen.get(d.id);
+  if (!t || t.destroyed) {
+    t = new PIXI.Text(text, Object.assign(CONFIG.canvasTextStyle.clone(), {fontSize: 26, fontWeight: "bold", strokeThickness: 5, align: "center"}));
+    t.anchor.set(0.5);
+    canvas.controls.addChild(t);
+    flaechenNamen.set(d.id, t);
+  }
+  t.text = text;
+  t.visible = d.visibility !== CONST.REGION_VISIBILITY.GAMEMASTER || game.user.isGM;
+  t.position.set(region.center.x, region.center.y);
+}
+Hooks.on("refreshRegion", flaecheAuffrischen);
+Hooks.on("deleteRegion", d => { flaechenNamen.get(d.id)?.destroy(); flaechenNamen.delete(d.id); });
+Hooks.on("canvasTearDown", () => { for (const t of flaechenNamen.values()) t.destroy(); flaechenNamen.clear(); });
+
+/* ---------- 9. Treffer/Verfehlt über dem Ziel ---------- */
+// Läuft bei allen: sobald die Midi-Karte das Angriffs-Flag bekommt (siehe angriffMerken).
+const gezeigt = new Set();
+Hooks.on("updateChatMessage", (msg, change) => {
+  const a = foundry.utils.getProperty(change, `flags.${ID}.angriff`);
+  if (!a?.ziele || !canvas?.ready) return;
+  for (const z of a.ziele) {
+    const key = `${msg.id}.${z.uuid}.${a.total}`;
+    if (gezeigt.has(key)) continue;
+    gezeigt.add(key);
+    const tok = fromUuidSync(z.uuid ?? "")?.object;
+    if (!tok) continue;
+    const [txt, fill] = a.krit ? ["KRITISCH!", 0xffd700] : a.patzer ? ["PATZER", 0xff4040] : z.treffer ? ["TREFFER", 0x50e050] : ["VERFEHLT", 0xc0c0c0];
+    canvas.interface.createScrollingText(tok.center, txt, {anchor: CONST.TEXT_ANCHOR_POINTS.TOP, direction: CONST.TEXT_ANCHOR_POINTS.TOP, fontSize: 44, fill, stroke: 0x000000, strokeThickness: 6, duration: 2500, jitter: 0});
+  }
+});
+
+/* ---------- 10. BG3-Leiste: Aktion abhaken ---------- */
+// Midi setzt Bonusaktion/Reaktion als Status (Einstellung "Display status icon"), die BG3-Leiste zeigt das an.
+// Für die Aktion merken wir uns die Runde am Akteur; stimmt sie mit der laufenden Runde überein, gilt sie als verbraucht.
+const rundeKey = () => game.combat?.started ? `${game.combat.id}.${game.combat.round}` : null;
+Hooks.on("midi-qol.RollComplete", async wf => {
+  try {
+    const a = wf?.actor, key = rundeKey();
+    if (!key || wf.activity?.activation?.type !== "action" || game.combat.combatant?.actor?.id !== a?.id) return;
+    if (a.isOwner && a.getFlag(ID, "aktion") !== key) await a.setFlag(ID, "aktion", key);
+  } catch (err) { console.warn(ID, "aktion", err); }
+});
+function aktionSync(fc = ui.BG3HUD_APP?.components?.filters) {
+  const btn = fc?.getAllFilterButtons?.().find(f => f.data.id === "action");
+  if (!btn || typeof fc._syncFilterUsedState !== "function") return;
+  const key = rundeKey();
+  fc._syncFilterUsedState(btn, !!key && fc.actor?.getFlag(ID, "aktion") === key);
+}
+Hooks.once("ready", async () => {
+  if (!game.modules.get("bg3-hud-dnd5e")?.active) return;
+  try {
+    const {DnD5eFilterContainer: C} = await import("/modules/bg3-hud-dnd5e/scripts/components/containers/DnD5eFilterContainer.js");
+    const orig = C?.prototype?.syncUsedActionFilters;
+    if (!orig) return;
+    C.prototype.syncUsedActionFilters = function (...args) { const r = orig.apply(this, args); aktionSync(this); return r; };
+  } catch (err) { console.warn(ID, "aktionSync", err); }
+});
+for (const h of ["updateActor", "updateCombat", "controlToken"]) Hooks.on(h, () => setTimeout(() => aktionSync(), 50));
