@@ -674,8 +674,8 @@ function sfZiele(t, combat, felder) {
   return alle.filter(o => o !== q && (art === "radius" ? sfAbstand(q, o) <= Number(ft) : sfAbstand(q, o) > Number(ft) && sfAbstand(q, o) <= Number(max)));
 }
 
-// Pro Ziel ein eigener Midi-Ablauf: Mehrere Monk-Anfragen in einem Ablauf blieben im Test hängen (2026-12-12).
-// SCs nacheinander (eine offene Anfrage je Spieler), NSCs parallel (würfeln automatisch). Schaden einmal für alle.
+// Pro Ziel ein eigener Midi-Ablauf, alle parallel; Schaden einmal für alle. Wartet ein Ablauf lange, fragt Midi
+// den Spieler meist nach einem optionalen Bonus (z.B. Dark One's Own Luck) – das ist kein Hänger.
 async function sfTeil(t, a, ziele) {
   if (!ziele.length) return [];
   const umg = game.actors.getName(UMGEBUNG), st = CONFIG.statusEffects.find(s => s.id === t.status);
@@ -696,10 +696,7 @@ async function sfTeil(t, a, ziele) {
     const wf = await MidiQOL.completeActivityUse(item.system.activities.get(aid), {midiOptions: {targetUuids: [o.document.uuid], ignoreUserTargets: true}});
     return wf?.failedSaves?.size ? o : null;
   };
-  const spieler = ziele.filter(o => o.actor?.hasPlayerOwner), rest = ziele.filter(o => !o.actor?.hasPlayerOwner);
-  const fail = await Promise.all(rest.map(eins));
-  for (const o of spieler) fail.push(await eins(o));
-  return fail.filter(Boolean);
+  return (await Promise.all(ziele.map(eins))).filter(Boolean);
 }
 
 async function sfAnkuendigen(a, combat, wer) {
@@ -784,9 +781,11 @@ async function kampf() {
   const esc = foundry.utils.escapeHTML, d = sfDaten();
   const sc = t => t.actor.type === "character" && t.actor.hasPlayerOwner;
   const feind = t => t.document.disposition === CONST.TOKEN_DISPOSITIONS.HOSTILE;
-  const vor = t => sc(t) || t.controlled || (feind(t) && !t.document.hidden);
+  const tot = t => (t.actor.system.attributes?.hp?.value ?? 1) <= 0;
+  // vorgehakt: SCs, Begleiter der Spieler (z.B. Schnabel), markierte und sichtbare Gegner – Tote (0 TP) nie
+  const vor = t => !tot(t) && (sc(t) || t.controlled || (t.actor.hasPlayerOwner && !feind(t)) || (feind(t) && !t.document.hidden));
   const box = (name, an, inhalt) => `<label style="display:flex;gap:6px;align-items:center"><input type="checkbox" name="${name}" ${an ? "checked" : ""}>${inhalt}</label>`;
-  const zeile = t => box(t.id, vor(t), `<img src="${t.document.texture.src}" width="28" height="28" style="border:0">${esc(t.name)}${t.document.hidden ? " <i>(versteckt)</i>" : ""}`);
+  const zeile = t => box(t.id, vor(t), `<img src="${t.document.texture.src}" width="28" height="28" style="border:0">${esc(t.name)}${t.document.hidden ? " <i>(versteckt)</i>" : ""}${tot(t) ? " <i>(0 TP)</i>" : ""}`);
   const akt = a => box(`sf__${a.id}`, false, `<span title="${esc(a.tell)}">${esc(a.name)}</span>`);
   const bosse = (d.bosse ?? []).filter(b => toks.some(t => t.name.includes(b.token)));
   const teile = [["Spielercharaktere", toks.filter(sc).map(zeile)], ["Gegner", toks.filter(t => !sc(t) && feind(t)).map(zeile)], ["Andere", toks.filter(t => !sc(t) && !feind(t)).map(zeile)],
