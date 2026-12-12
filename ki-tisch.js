@@ -548,3 +548,42 @@ Hooks.once("ready", async () => {
   } catch (err) { console.warn(ID, "aktionSync", err); }
 });
 for (const h of ["updateActor", "updateCombat", "controlToken", "createActiveEffect", "deleteActiveEffect"]) Hooks.on(h, () => setTimeout(() => aktionSync(), 50));
+
+/* ---------- 11. Fallen beim Hovern ---------- */
+// Werte stehen am Verhalten "Makro ausführen" (flags.world.kiFalle, gesetzt von "KI – Falle in Region einrichten").
+// DM: alle Fallen mit allen Werten, außerhalb der Regionen-Ebene. Spieler: nur Fallen mit kiFalle.sichtbar
+// (Region-Sichtbarkeit "immer", "KI – Falle für SCs sichtbar (an/aus)"), nur Name und Hinweis, ohne Auslöser und Schaden.
+function fallenText(f) {
+  const ab = CONFIG.DND5E.abilities[f.ability]?.label ?? f.ability;
+  const typ = CONFIG.DND5E.damageTypes[f.type]?.label ?? f.type ?? "";
+  const was = f.mode === "save" ? `${ab}-Rettungswurf SG ${f.dc}${f.formula ? `, ${f.formula} ${typ}${f.onSave === "half" ? " (halb bei Erfolg)" : ""}` : ""}`
+    : f.formula ? `${f.formula} ${typ}` : "nur Hinweis an den DM";
+  const wann = f.event === "tokenMoveIn" ? "Betreten" : "Zugbeginn darin";
+  return `<b>⚠ ${f.name}</b><br>${was}<br><small>${wann} · ${f.wer === "sc" ? "nur SCs" : "alle"}${f.einmalig ? " · einmalig" : ""}${f.sichtbar ? " · 👁 für SCs sichtbar" : ""}</small>`;
+}
+const spielerText = f => `<b>⚠ ${f.name}</b>${f.hinweis ? `<br>${f.hinweis}` : ""}`;
+let fallenTip;
+const fallenHover = foundry.utils.throttle(ev => {
+  const gm = game.user.isGM;
+  if (!canvas?.ready || (gm && canvas.activeLayer === canvas.regions)) return fallenTip?.remove();
+  const p = ev.getLocalPosition(canvas.stage), zeilen = [];
+  for (const r of canvas.scene.regions) {
+    let fs = r.behaviors.filter(b => b.flags?.world?.kiFalle);
+    if (!gm) fs = r.visibility === CONST.REGION_VISIBILITY.ALWAYS ? fs.filter(b => !b.disabled && b.flags.world.kiFalle.sichtbar) : [];
+    if (!fs.length || !r.testPoint({x: p.x, y: p.y, elevation: 0})) continue;
+    if (!gm) { zeilen.push(spielerText(fs[0].flags.world.kiFalle)); continue; }
+    const an = fs.filter(b => !b.disabled);
+    zeilen.push(an.length ? an.map(b => fallenText(b.flags.world.kiFalle)).join("<hr>") : `<b>⚠ ${fs[0].flags.world.kiFalle.name}</b><br><small>bereits ausgelöst</small>`);
+  }
+  if (!zeilen.length) return fallenTip?.remove();
+  fallenTip ??= Object.assign(document.createElement("div"), {id: "ki-fallen-tip"});
+  fallenTip.style.cssText = "position:fixed;z-index:1000;pointer-events:none;max-width:320px;padding:6px 9px;border-radius:6px;background:rgba(20,10,10,.92);border:1px solid #c33;color:#eee;font-size:13px;line-height:1.35";
+  fallenTip.innerHTML = zeilen.join("<hr>");
+  fallenTip.style.left = `${ev.clientX + 18}px`; fallenTip.style.top = `${ev.clientY + 18}px`;
+  document.body.append(fallenTip);
+}, 60);
+Hooks.on("canvasReady", () => {
+  canvas.stage.off("pointermove", fallenHover).on("pointermove", fallenHover);
+  canvas.app.view.addEventListener("pointerleave", () => fallenTip?.remove());
+});
+Hooks.on("canvasTearDown", () => fallenTip?.remove());
